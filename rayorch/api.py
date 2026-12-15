@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Self, overload
 
@@ -11,6 +11,9 @@ from ._model import PortRef
 if TYPE_CHECKING:
     from ._program.plan import CompiledProgram
     from .result import RunResult
+
+
+DEFAULT_INPUT_BATCH_SIZE = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +119,7 @@ class Pipeline:
 
     def run(
         self,
-        *source_columns: Sequence[Any],
+        *source_columns: Iterable[Any],
         input_batch_size: int | None = None,
         max_active_input_batches: int = 1,
         address: str | None = None,
@@ -136,6 +139,23 @@ class Pipeline:
             input_batch_size=input_batch_size,
             max_active_input_batches=max_active_input_batches,
             address=address,
+            ray_init_kwargs=ray_init_kwargs,
+        )
+
+    def iter_batches(
+        self,
+        *source_columns: Iterable[Any],
+        input_batch_size: int = DEFAULT_INPUT_BATCH_SIZE,
+        max_active_input_batches: int = 1,
+        address: str | None = None,
+        ray_init_kwargs: dict[str, Any] | None = None,
+    ) -> Iterator[object]:
+        """Stream ordered output batches with a temporary executor."""
+        from .runner import iter_batches
+
+        yield from iter_batches(
+            self, *source_columns, input_batch_size=input_batch_size,
+            max_active_input_batches=max_active_input_batches, address=address,
             ray_init_kwargs=ray_init_kwargs,
         )
 

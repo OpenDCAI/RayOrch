@@ -90,6 +90,16 @@ print(result.outputs)  # [3, 4, 5]
 
 `forward()` is traced once to build a static graph; it does not execute the UDF. `pipeline.run(...)` manages a temporary `Executor`. Keep an `Executor` open when repeated runs should reuse already-started actors and loaded models.
 
+For a long input, pass an iterator and consume the results incrementally.
+
+```python
+rows = (i for i in range(1_000_000))
+for batch in MyPipeline().iter_batches(rows, input_batch_size=128, max_active_input_batches=4):
+    print(len(batch))
+```
+
+Each column may be a one-shot iterable. Unequal column lengths raise ValueError. Each yield gives the output tree of one input batch in source order. The window includes both running batches and completed batches awaiting delivery. Close the iterator to stop early and shut down its executor. Use run() for finite inputs when you need all results and detailed metrics.
+
 ## Programming model
 
 <p align="center">

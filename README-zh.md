@@ -90,6 +90,16 @@ print(result.outputs)  # [3, 4, 5]
 
 forward() 只会被追踪一次，用来构建静态图，不会在这里执行 UDF。pipeline.run(...) 会自动管理临时 Executor；如果多次运行需要复用已经启动的 Actor 和已加载的模型，则保持一个 Executor。
 
+对长输入，直接传入迭代器，按批消费结果。
+
+```python
+rows = (i for i in range(1_000_000))
+for batch in MyPipeline().iter_batches(rows, input_batch_size=128, max_active_input_batches=4):
+    print(len(batch))
+```
+
+每个输入列可以是单次迭代的 Iterable。列按行对齐，长度不一致时抛出 ValueError。每次返回一个输入批对应的输出树，顺序与输入一致。窗口同时限制运行中的批次和等候交付的结果。提前结束时调用迭代器的 close()，本次执行器会关闭。run() 保留完整结果及指标，适合有限输入。
+
 ## 编程模型
 
 <p align="center">

@@ -777,3 +777,68 @@ def test_exhausted_infrastructure_budget_aborts_without_data_failure(tmp_path):
     assert "AlwaysCrash" in message
     assert "INFRA_FAILURE" in message
     assert "generation=1" in message
+
+
+def test_iter_batches_pulls_only_the_window_and_reuses_actors():
+    from itertools import count
+
+    seen = []
+
+    def source():
+        for i in count():
+            seen.append(i)
+            yield i
+
+    with Executor(IdentityPipeline()) as executor:
+        batches = executor.iter_batches(source(), input_batch_size=3, max_active_input_batches=2)
+        assert not seen
+        first = next(batches)
+        assert [i for i, _ in first] == [0, 1, 2]
+        assert seen == list(range(6))
+        with pytest.raises(RuntimeError, match="already running"):
+            executor.run([0])
+        second = next(batches)
+        assert seen == list(range(9))
+        assert len({pid for _, pid in first + second}) == 1
+        assert executor.peak_active_input_batches == 2
+        assert executor.call_metrics()[0].batch_sizes == ()
+        batches.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            executor.run([0])
+
+
+def test_iter_batches_order_and_alignment():
+    with Executor(KeywordPipeline()) as executor:
+        assert list(executor.iter_batches([], [])) == []
+        rows = executor.iter_batches(iter(range(5)), (10 for _ in range(5)), input_batch_size=2)
+        assert list(rows) == [[10, 11], [12, 13], [14]]
+        assert executor.run(iter(range(3)), iter(range(3))).outputs == [0, 2, 4]
+        with pytest.raises(ValueError, match="row-aligned"):
+            list(executor.iter_batches(iter(range(4)), iter(range(3)), input_batch_size=2))
+
+
+def test_iter_batches_on_pipeline_preserves_output_tree():
+    class Two(ro.Pipeline):
+        def forward(self, items):
+            return items, (items, items)
+
+    batches = Two().iter_batches(iter([1, 2, 3]), input_batch_size=2, max_active_input_batches=2)
+    assert list(batches) == [([1, 2], ([1, 2], [1, 2])), ([3], ([3], [3]))]
+
+
+def test_slow_head_limits_out_of_order_completions():
+    class Straggler:
+        def run(self, values):
+            if values == [0]:
+                time.sleep(0.25)
+            return values
+
+    class Ordered(ro.Pipeline):
+        def forward(self, values):
+            return ro.RayModule(Straggler).ray_options(replicas=2, num_cpus=0)(values)
+
+    source = iter(range(12))
+    batches = Ordered().iter_batches(source, input_batch_size=1, max_active_input_batches=3)
+    assert next(batches) == [0]
+    assert source.__length_hint__() == 9
+    assert list(batches) == [[i] for i in range(1, 12)]

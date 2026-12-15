@@ -9,11 +9,12 @@ never mixes Calls or input batches.
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, cast
 
-from ..api import Pipeline
+from ..api import DEFAULT_INPUT_BATCH_SIZE, Pipeline
 from .._runtime.materialize import materialize_tree
 from .._model import CallRef, PoolRef
 from .._program.plan import CallDispatchSpec, CompiledProgram
@@ -38,7 +39,7 @@ class _CallCounters:
     rpcs: int = 0
     grain_dispatches: int = 0
     grain_requeues: int = 0
-    batch_sizes: list[int] = field(default_factory=list)
+    batch_sizes: list[int] | None = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -75,6 +76,9 @@ class Executor:
     Logical propagation, entity lineage, and Grain lifecycle state remain in
     :class:`InputBatchEngine` and :class:`DispatchState`.
     """
+
+    _running = False
+    peak_active_input_batches = 0
 
     def __init__(
         self,
@@ -130,114 +134,119 @@ class Executor:
 
     def run(
         self,
-        *source_columns: Sequence[Any],
+        *source_columns: Iterable[Any],
         input_batch_size: int | None = None,
         max_active_input_batches: int = 1,
     ) -> RunResult:
-        """Execute finite row-aligned sequences with bounded input batch overlap.
+        """Collect ordered outputs and full metrics for a finite input.
 
-        ``input_batch_size`` counts source rows (None uses the full input).
-        ``max_active_input_batches`` limits overlapping input batch lifecycles.
-        Each Call separately limits its execution microbatches via ``batch_size``.
+        With no batch size, keep the original one-batch behavior for sequence
+        columns. One-shot iterators default to batches of 128 rows.
         """
+        size = input_batch_size
+        if size is None:
+            first = source_columns[0] if source_columns else None
+            size = DEFAULT_INPUT_BATCH_SIZE
+            if isinstance(first, Sequence) and all(isinstance(c, Sequence) for c in source_columns[1:]):
+                size = max(1, len(first))
+        metrics: list[InputBatchMetrics] = []
+        started = time.perf_counter()
+        outputs = list(self._execute(source_columns, size, max_active_input_batches, metrics))
+        return RunResult(
+            self._merge_outputs(outputs),
+            time.perf_counter() - started,
+            self.call_metrics(),
+            tuple(metrics),
+            self.peak_active_input_batches,
+            actor_count=sum(self._actor_instances_by_pool.values()),
+        )
 
-        if self._closed:
-            raise RuntimeError("Executor is closed")
+    def iter_batches(
+        self,
+        *source_columns: Iterable[Any],
+        input_batch_size: int = DEFAULT_INPUT_BATCH_SIZE,
+        max_active_input_batches: int = 1,
+    ) -> Iterator[object]:
+        """Yield one ordered output tree per input batch, without accumulating results.
 
-        columns = self._normalize_sources(source_columns)
-        row_count = len(columns[0])
-        if max_active_input_batches <= 0:
+        Reading, running and waiting for the consumer share the same window.
+        Consume or close this iterator before starting another execution.
+        Closing early aborts the run and closes this executor.
+        """
+        return self._execute(source_columns, input_batch_size, max_active_input_batches, None)
+
+    def _execute(
+        self,
+        sources: tuple[Iterable[Any], ...],
+        size: int,
+        window: int,
+        metrics: list[InputBatchMetrics] | None,
+    ) -> Iterator[object]:
+        if self._closed or self._running:
+            raise RuntimeError("Executor is closed" if self._closed else "Executor already running")
+        if not sources or len(sources) != len(self.plan.source_ports):
+            raise ValueError("source column count does not match Pipeline.forward")
+        if window <= 0:
             raise ValueError("max_active_input_batches must be positive")
-        if input_batch_size is None:
-            input_batch_size = max(1, row_count)
-        if input_batch_size <= 0:
+        if size <= 0:
             raise ValueError("input_batch_size must be positive")
+        if len({len(c) for c in sources if isinstance(c, Sequence)}) > 1:
+            raise ValueError("source columns must be row-aligned")
 
-        slices = [
-            tuple(column[start : start + input_batch_size] for column in columns)
-            for start in range(0, row_count, input_batch_size)
-        ]
-        if not slices:
-            slices = [tuple(() for _ in columns)]
-
-        # Actor pools persist across runs; mutable counters do not.
+        inputs = tuple(map(iter, sources))
         self.store.clear_cache()
         self._pool_cursor = {pool: 0 for pool in self._calls_by_pool}
-        self._counters = {call: _CallCounters() for call in self.plan.calls}
-        self._actor_instances_by_pool = {
-            pool: len(actors)
-            for pool, actors in self._actors.items()
+        self._counters = {
+            call: _CallCounters(batch_sizes=[] if metrics is not None else None)
+            for call in self.plan.calls
         }
-        metrics_by_input_batch: list[InputBatchMetrics | None] = [None] * len(slices)
+        self._actor_instances_by_pool = {pool: len(a) for pool, a in self._actors.items()}
         active: dict[int, _InputBatchSlot] = {}
-        completed: dict[int, object] = {}
         pending_rpcs: dict[Any, _PendingRpc] = {}
-        next_input_batch = 0
-        execution_started = False
-        high_watermark = 0
-        started = time.perf_counter()
-
-        # Event-loop invariants:
-        # 1. active[index] uniquely owns that input batch's Engine;
-        # 2. every pending ObjectRef maps to exactly one _PendingRpc;
-        # 3. a busy actor has one such RPC and is released in finally;
-        # 4. materialization requires both no pending RPC and Engine complete.
+        admitted = 0
+        exhausted = False
+        self.peak_active_input_batches = 0
+        self._running = True
         try:
-            while len(completed) < len(slices):
-                while (
-                    next_input_batch < len(slices)
-                    and len(active) < max_active_input_batches
-                ):
-                    execution_started = True
-                    engine = self._admit_input_batch(slices[next_input_batch])
-                    active[next_input_batch] = _InputBatchSlot(
-                        next_input_batch,
-                        engine,
-                    )
-                    next_input_batch += 1
-                    high_watermark = max(high_watermark, len(active))
+            while not exhausted or active:
+                while not exhausted and len(active) < window:
+                    columns = tuple(tuple(islice(it, size)) for it in inputs)
+                    if len({len(column) for column in columns}) > 1:
+                        raise ValueError("source columns must be row-aligned")
+                    n = len(columns[0])
+                    exhausted = n < size
+                    # run([]) still returns the empty output tree and one metrics snapshot.
+                    if not n and (admitted or metrics is None):
+                        break
+                    active[admitted] = _InputBatchSlot(admitted, self._admit_input_batch(columns))
+                    del columns
+                    admitted += 1
+                    self.peak_active_input_batches = max(self.peak_active_input_batches, len(active))
 
-                made_progress = self._dispatch_ready(active, pending_rpcs)
-
-                # An input batch cannot retire while one of its RPCs is pending.
-                pending_input_batches = {
-                    rpc.input_batch_index for rpc in pending_rpcs.values()
-                }
-                for index, slot in tuple(active.items()):
-                    if (
-                        index not in pending_input_batches
-                        and slot.engine.is_complete()
-                    ):
-                        completed[index] = materialize_tree(
-                            self.plan,
-                            slot.engine,
-                            self.store,
-                        )
-                        # Materialization copied final values into driver output.
-                        # The cache only deduplicates block reads within one turn.
-                        self.store.clear_cache()
-                        # Drop bindings such as page-image ObjectRefs after output
-                        # materialization; results retain immutable metrics only.
-                        released = slot.engine.release_values()
-                        metrics_by_input_batch[index] = InputBatchMetrics(
-                            index=index,
-                            entity_count=slot.engine.entity_count,
-                            item_count=slot.engine.item_count,
-                            expansion_count=slot.engine.expansion_count,
-                            grain_count=slot.engine.grain_count,
-                            released_values=released,
-                        )
-                        del active[index]
-
-                if len(completed) == len(slices):
+                if not active:
                     break
-                if (
-                    not pending_rpcs
-                    and next_input_batch < len(slices)
-                    and len(active) < max_active_input_batches
-                ):
-                    # Retirement freed admission credit for a remaining source
-                    # slice, so the following turn can make progress.
+                made_progress = self._dispatch_ready(active, pending_rpcs)
+                # Keep out-of-order completions in their slots. A slow head or
+                # a paused consumer can never create an unbounded reorder buffer.
+                index = next(iter(active))
+                head = active[index].engine
+                if (all(rpc.input_batch_index != index for rpc in pending_rpcs.values())
+                        and head.is_complete()):
+                    output = materialize_tree(self.plan, head, self.store)
+                    self.store.clear_cache()
+                    released = head.release_values()
+                    if metrics is not None:
+                        metrics.append(InputBatchMetrics(
+                            index=index,
+                            entity_count=head.entity_count,
+                            item_count=head.item_count,
+                            expansion_count=head.expansion_count,
+                            grain_count=head.grain_count,
+                            released_values=released,
+                        ))
+                    del active[index], head
+                    yield output
+                    del output
                     continue
                 if not pending_rpcs and made_progress:
                     # A cleanup-only reservation can publish SUPPRESSED facts
@@ -266,28 +275,12 @@ class Executor:
                 finally:
                     pending_rpc.actor.busy = False
 
-            elapsed_s = time.perf_counter() - started
-            calls = self._freeze_call_metrics()
-            if any(metrics is None for metrics in metrics_by_input_batch):
-                raise AssertionError("completed run lost an input batch metrics snapshot")
-            return RunResult(
-                self._merge_outputs([completed[index] for index in range(len(slices))]),
-                elapsed_s,
-                calls,
-                cast(tuple[InputBatchMetrics, ...], tuple(metrics_by_input_batch)),
-                high_watermark,
-                actor_count=sum(self._actor_instances_by_pool.values()),
-            )
         except BaseException:
-            # Ray Data uses the same execution-level fail-stop contract: once an
-            # exception escapes an active execution, pending actor work is not
-            # treated as a reusable clean queue. Preserve the original exception.
-            if execution_started:
-                try:
-                    self.close()
-                except BaseException:
-                    pass
+            if admitted:
+                self.close()
             raise
+        finally:
+            self._running = False
 
     def close(self) -> None:
         """Release actors and shut down only a Ray runtime owned by this executor."""
@@ -309,8 +302,8 @@ class Executor:
 
     # ── Immutable result snapshots ──────────────────────
 
-    def _freeze_call_metrics(self) -> tuple[CallMetrics, ...]:
-        """Freeze counters in stable CallRef order for the public result."""
+    def call_metrics(self) -> tuple[CallMetrics, ...]:
+        """Return per-call counters. Streaming omits the per-RPC batch size history."""
 
         snapshots = []
         for call in sorted(self.plan.calls, key=lambda ref: ref.value):
@@ -325,7 +318,7 @@ class Executor:
                     rpcs=counters.rpcs,
                     grain_dispatches=counters.grain_dispatches,
                     grain_requeues=counters.grain_requeues,
-                    batch_sizes=tuple(counters.batch_sizes),
+                    batch_sizes=tuple(counters.batch_sizes or ()),
                 )
             )
         return tuple(snapshots)
@@ -341,19 +334,6 @@ class Executor:
         self.close()
 
     # ── Source admission and work-conserving dispatch ───────────────────
-
-    def _normalize_sources(
-        self,
-        source_columns: tuple[Sequence[Any], ...],
-    ) -> tuple[tuple[Any, ...], ...]:
-        """Eagerly snapshot finite sources and validate row alignment."""
-
-        if len(source_columns) != len(self.plan.source_ports):
-            raise ValueError("source column count does not match Pipeline.forward")
-        columns = tuple(tuple(column) for column in source_columns)
-        if len({len(column) for column in columns}) != 1:
-            raise ValueError("source columns must be row-aligned")
-        return columns
 
     def _admit_input_batch(
         self,
@@ -422,7 +402,8 @@ class Executor:
                 counters = self._counters[call]
                 counters.rpcs += 1
                 counters.grain_dispatches += len(batch.grains)
-                counters.batch_sizes.append(len(batch.grains))
+                if counters.batch_sizes is not None:
+                    counters.batch_sizes.append(len(batch.grains))
                 made_progress = True
         return made_progress
 
